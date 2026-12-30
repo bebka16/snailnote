@@ -1781,8 +1781,9 @@
             /<a[^>]*href='([^']+)'[^>]*>\s*<img src='(git\.webp|tg\.png|dc\.png|site\.png)'[^>]*>\s*([\s\S]*?)<\/a>/gi,
             (_, href, src, text) => `<a class="about-link-row" href="${href}" target="_blank"><span class="about-icon">${iconBySrc[src]}</span><span>${text.trim()}</span></a>`
           );
+          aboutContent = aboutContent.replace(/<br\s*\/?>\s*(?=<a class="about-link-row")/i, '');
           aboutContent = aboutContent.replace(/<a class="about-link-row"/i, `${donateHtml}<a class="about-link-row"`);
-          aboutContent = aboutContent.replace(/<\/a>\s*<br>\s*<a class="about-link-row"/gi, `</a><a class="about-link-row"`);
+          aboutContent = aboutContent.replace(/<\/a>\s*<br\s*\/?>\s*<a class="about-link-row"/gi, `</a><a class="about-link-row"`);
           html = `<h2>${escapeHtml(getLocalizedString('settingsAboutSection') || 'О программе')}</h2><div>${aboutContent}</div>`;
           break;
       }
@@ -2994,7 +2995,14 @@
 
     window.addEventListener('beforeunload', saveSessionToCache);
 
-    require.config({ paths: { vs: 'monaco/min/vs' } });
+    let monacoVsPath = 'monaco/min/vs';
+    try {
+      const monacoUrl = new URL('monaco/min/vs', window.location.href).href;
+      monacoVsPath = (typeof require === 'function')
+        ? require('url').fileURLToPath(monacoUrl).replace(/\\/g, '/')
+        : monacoUrl;
+    } catch (e) {}
+    require.config({ paths: { vs: monacoVsPath } });
     require(['vs/editor/editor.main'], async function () {
       await loadAllLocales();
       currentLanguage = localStorage.getItem('appLanguage') || 'gb';
