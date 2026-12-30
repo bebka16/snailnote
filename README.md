@@ -25,14 +25,12 @@ If you would like to create an extension, theme, or localization package for thi
 
 ### Screenshots
 
-#### Editor, local web server & snail mascot
-![Main Editor](screenshots/main-editor.png)
+![Screenshot 1](screenshots/1.png)
 
-#### Split-screen mode
-![Split Screen](screenshots/split-screen.png)
+![Screenshot 2](screenshots/2.png)
 
-#### Redesigned settings with real UI previews
-![Settings](screenshots/settings.png)
+![Screenshot 3](screenshots/3.png)
 
-#### Unsaved changes prompt
-![Unsaved Changes Dialog](screenshots/unsaved-dialog.png)
+![Screenshot 4](screenshots/4.png)
+
+![Screenshot 5](screenshots/5.png)
