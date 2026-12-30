@@ -34,3 +34,5 @@ If you would like to create an extension, theme, or localization package for thi
 ![Screenshot 4](screenshots/4.png)
 
 ![Screenshot 5](screenshots/5.png)
+
+![Screenshot 6](screenshots/6.png)
