@@ -2995,12 +2995,14 @@
 
     window.addEventListener('beforeunload', saveSessionToCache);
 
-    let monacoVsPath = 'monaco/min/vs';
+    let monacoVsPath = new URL('monaco/min/vs', window.location.href).href;
     try {
-      const monacoUrl = new URL('monaco/min/vs', window.location.href).href;
-      monacoVsPath = (typeof require === 'function')
-        ? require('url').fileURLToPath(monacoUrl).replace(/\\/g, '/')
-        : monacoUrl;
+      const nodeReq = (typeof require === 'function' && typeof require.nodeRequire === 'function')
+        ? require.nodeRequire
+        : (typeof module !== 'undefined' && typeof module.require === 'function' ? module.require : null);
+      if (nodeReq) {
+        monacoVsPath = nodeReq('url').fileURLToPath(monacoVsPath).replace(/\\/g, '/');
+      }
     } catch (e) {}
     require.config({ paths: { vs: monacoVsPath } });
     require(['vs/editor/editor.main'], async function () {
