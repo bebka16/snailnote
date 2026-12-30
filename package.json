@@ -1,6 +1,6 @@
 {
   "name": "Snail",
-  "version": "2.0.0",
+  "version": "2.2.0",
   "description": "The note of the snail :)",
   "main": "main.js",
   "scripts": {
@@ -15,30 +15,39 @@
       "output": "release"
     },
     "win": {
-      "target": "nsis",
+      "target": [
+        "dir"
+      ],
       "icon": "snail.ico"
     },
-    "nsis": {
-      "oneClick": false,
-      "perMachine": true,
-      "allowToChangeInstallationDirectory": true
+    "linux": {
+      "target": [
+        "AppImage",
+        "deb"
+      ],
+      "icon": "snail.png",
+      "category": "Development"
+    },
+    "mac": {
+      "target": [
+        "dmg",
+        "zip"
+      ],
+      "icon": "snail.png",
+      "category": "public.app-category.developer-tools"
     },
     "files": [
       "main.js",
-      "css.css",
       "preload.js",
-      "index.html",
-      "dark.css",
+      "snail.ico",
       "snail.png",
-      "tick.png",
-      "full-size.png",
-      "locales/**/*",
-      "langi/**/*",
-      "flags/**/*",
-      "fontawesome/**/*",
-      "node_modules/**/*",
+      "package.json",
       "snail/**/*",
-      "**/*"
+      "monaco/**/*",
+      "node_modules/**/*",
+      "!release/**/*",
+      "!dist/**/*",
+      "!.github/**/*"
     ]
   },
   "devDependencies": {
@@ -47,7 +56,6 @@
     "electron-packager": "^17.1.2"
   },
   "dependencies": {
-    "@electron/remote": "^2.0.10",
     "monaco-editor": "^0.34.1"
   }
 }
