@@ -5,6 +5,11 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag
+        required: false
+        default: v2.2.0
 
 permissions:
   contents: write
@@ -62,3 +67,17 @@ jobs:
           path: |
             release/*.dmg
             release/*.zip
+
+      - name: Attach Linux assets to release
+        if: matrix.os == 'ubuntu-latest'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: gh release upload "$TAG" release/*.AppImage release/*.deb --clobber
+
+      - name: Attach macOS assets to release
+        if: matrix.os == 'macos-latest'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag || github.ref_name }}
+        run: gh release upload "$TAG" release/*.dmg release/*.zip --clobber
