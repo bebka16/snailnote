@@ -416,6 +416,13 @@
     let showStatusBar = true;
     let unsavedFiles = new Set();
     let sessionSaveTimer = null;
+    let sessionHasPendingChanges = false;
+    let findDebounceTimer = null;
+    let editorResizeObserver = null;
+    let editorLayoutRaf = null;
+    let splitLayoutRaf = null;
+    let miniRectCache = null;
+    let expRectCache = null;
     let untitledCounter = 1;
     let externalChangeQueue = [];
     let activeExternalChange = null;
@@ -528,16 +535,96 @@
       return currentFileId ? openFiles.get(currentFileId) || null : null;
     }
 
+    function getFileContent(file) {
+      if (!file) return '';
+      if (file.model && !file.model.isDisposed()) return file.model.getValue();
+      if (currentFileId === file.id && editor) {
+        const m = editor.getModel();
+        if (m && !m.isDisposed()) return m.getValue();
+      }
+      return file.content || '';
+    }
+
+    function ensureFileModel(file) {
+      if (!file || file.type === 'browser') return null;
+      if (!file.model || file.model.isDisposed()) {
+        file.model = monaco.editor.createModel(file.content || '', file.language || 'plaintext');
+        file.content = null;
+      }
+      return file.model;
+    }
+
+    async function ensureFileLoaded(file) {
+      if (!file || file.type === 'browser') return;
+      if (file.model && !file.model.isDisposed()) return;
+      if (file.needsDraftLoad && window.electronAPI && window.electronAPI.readSessionDraft) {
+        const draft = await window.electronAPI.readSessionDraft(file.id);
+        if (draft !== null) {
+          file.content = draft;
+          file.needsDraftLoad = false;
+          file.needsDiskLoad = false;
+        } else {
+          file.needsDraftLoad = false;
+        }
+      }
+      if (file.needsDiskLoad && !file.isUntitled && isAbsoluteDiskPath(file.path) && window.electronAPI) {
+        const info = await window.electronAPI.readFileInfo(file.path);
+        if (info && info.content !== null) {
+          file.content = info.content;
+          file.mtimeMs = info.mtimeMs;
+          file.size = info.size;
+        }
+        file.needsDiskLoad = false;
+      }
+      ensureFileModel(file);
+      if (file.model && !file.model.isDisposed() && (file.isUntitled || unsavedFiles.has(file.id))) {
+        if (file.draftSavedVersion === undefined) {
+          file.draftSavedVersion = file.model.getAlternativeVersionId();
+        }
+      }
+    }
+
+    function disposeOrphanModel(model) {
+      if (!model || model.isDisposed()) return;
+      for (const f of openFiles.values()) {
+        if (f.model === model) return;
+      }
+      if (splitEditor && splitEditor.getModel() === model) return;
+      model.dispose();
+    }
+
+    function scheduleEditorLayout() {
+      if (editorLayoutRaf !== null) return;
+      editorLayoutRaf = requestAnimationFrame(() => {
+        editorLayoutRaf = null;
+        if (editor) editor.layout();
+      });
+    }
+
+    function scheduleSplitLayout() {
+      if (splitLayoutRaf !== null) return;
+      splitLayoutRaf = requestAnimationFrame(() => {
+        splitLayoutRaf = null;
+        if (splitEditor) splitEditor.layout();
+      });
+    }
+
+    function invalidateSnailRects() {
+      miniRectCache = null;
+      expRectCache = null;
+    }
+
     function scheduleSessionSave() {
+      sessionHasPendingChanges = true;
       if (sessionSaveTimer) clearTimeout(sessionSaveTimer);
       sessionSaveTimer = setTimeout(() => {
         sessionSaveTimer = null;
         saveSessionToCache();
-      }, 600);
+      }, 1000);
     }
 
     async function refreshExplorer() {
-      if (!explorerCurrentPath || !explorerVisible || document.hidden) return;
+      if (!explorerCurrentPath || !explorerVisible || document.hidden || !document.hasFocus()) return;
       try {
         const entries = await window.electronAPI.readDirectory(explorerCurrentPath);
         const currentItems = new Set();
@@ -694,6 +781,7 @@
       miniSnailWidget.classList.toggle('is-sleeping', sleeping);
       miniSnailWidget.classList.toggle('is-blinking', inSettings && !sleeping);
       miniSnailImg.src = sleeping ? 'snail-sleep.png' : 'snail-mini-blank.png';
+      invalidateSnailRects();
       if ((inSettings || sleeping) && miniSnailEyes) {
         miniSnailEyes.setAttribute('transform', 'translate(0 0)');
       }
@@ -717,8 +805,12 @@
       const ease = 0.22;
 
       if (miniSnailWidget && miniSnailEyes && miniSnailWidget.classList.contains('visible')) {
-        const rect = miniSnailWidget.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) {
+        if (!miniRectCache) {
+          const r = miniSnailWidget.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) miniRectCache = { left: r.left, top: r.top, width: r.width, height: r.height };
+        }
+        const rect = miniRectCache;
+        if (rect && rect.width > 0 && rect.height > 0) {
           const cx = rect.left + rect.width * 0.20;
           const cy = rect.top + rect.height * 0.54;
           const dx = miniCursorX - cx;
@@ -738,8 +830,12 @@
 
       const expEyes = fileExplorer.querySelector('.explorer-snail-wrap img.explorersnail-eyes');
       if (expEyes && explorerVisible && !explorerCurrentPath && !document.body.classList.contains('dialog-mascot-active')) {
-        const rect = expEyes.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) {
+        if (!expRectCache) {
+          const r = expEyes.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) expRectCache = { left: r.left, top: r.top, width: r.width, height: r.height };
+        }
+        const rect = expRectCache;
+        if (rect && rect.width > 0 && rect.height > 0) {
           const cx = rect.left + rect.width * 0.18;
           const cy = rect.top + rect.height * 0.57;
           const dx = miniCursorX - cx;
@@ -1032,8 +1128,9 @@
         if (newWidth < 100) newWidth = 100;
         if (newWidth > window.innerWidth * 0.6) newWidth = window.innerWidth * 0.6;
         fileExplorer.style.width = newWidth + 'px';
-        if (editor) editor.layout();
-        if (splitEditor) splitEditor.layout();
+        invalidateSnailRects();
+        scheduleEditorLayout();
+        scheduleSplitLayout();
       });
       document.addEventListener('mouseup', function() {
         if (isResizing) {
@@ -1325,9 +1422,13 @@
       return editor;
     }
 
-    function openSplitWithFile(fileId) {
+    async function openSplitWithFile(fileId) {
       const file = openFiles.get(fileId);
       if (!file) return;
+      if (file.type !== 'browser' && (file.needsDiskLoad || file.needsDraftLoad)) {
+        await ensureFileLoaded(file);
+        if (!openFiles.has(fileId)) return;
+      }
       splitFileId = fileId;
       splitPaneTitle.textContent = file.name;
       splitDivider.classList.add('active');
@@ -1396,15 +1497,13 @@
         splitPaneBody.appendChild(splitBrowserPanel);
       } else {
         splitEditorEl.style.display = 'block';
-        if (!file.model) {
-          file.model = monaco.editor.createModel(file.content || '', file.language || 'plaintext');
-        }
+        ensureFileModel(file);
         const fontSize = parseInt(localStorage.getItem('editorFontSize'), 10) || 14;
         if (!splitEditor) {
           splitEditor = monaco.editor.create(splitEditorEl, {
             model: file.model,
             theme: currentTheme,
-            automaticLayout: true,
+            automaticLayout: false,
             minimap: { enabled: !hideSplitMinimap },
             fontSize,
             lineNumbers: 'on',
@@ -1421,8 +1520,18 @@
               useShadows: false
             }
           });
+          if (editorResizeObserver) editorResizeObserver.observe(splitEditorEl);
           splitEditor.onDidFocusEditorWidget(() => {
             activePaneEditor = splitEditor;
+          });
+          splitEditor.onDidChangeModelContent(() => {
+            if (suppressContentChange || !splitFileId) return;
+            const sf = openFiles.get(splitFileId);
+            if (sf && sf.type !== 'browser') {
+              sf.draftDirty = true;
+              if (!unsavedFiles.has(sf.id)) updateUnsavedState(sf.id, true);
+              scheduleSessionSave();
+            }
           });
           splitEditor.onDidChangeCursorPosition(e => {
             if (activePaneEditor === splitEditor) {
@@ -1451,8 +1560,8 @@
       editorElement.style.flex = `${splitRatio} 1 0`;
       browserPanel.style.flex = `${splitRatio} 1 0`;
       splitPane.style.flex = `${1 - splitRatio} 1 0`;
-      if (editor) editor.layout();
-      if (splitEditor) splitEditor.layout();
+      if (editor) scheduleEditorLayout();
+      if (splitEditor) scheduleSplitLayout();
       applyMinimapState();
       updateViewMenuChecks();
     }
@@ -1469,12 +1578,18 @@
         splitBrowserWebview = null;
         splitBrowserUrlInput = null;
       }
+      if (splitEditor) {
+        if (editorResizeObserver) editorResizeObserver.unobserve(splitEditorEl);
+        splitEditor.setModel(null);
+        splitEditor.dispose();
+        splitEditor = null;
+      }
       editorElement.style.flex = '';
       browserPanel.style.flex = '';
       splitPane.style.flex = '';
       splitEditorEl.style.display = 'block';
       applyMinimapState();
-      if (editor) editor.layout();
+      if (editor) scheduleEditorLayout();
       updateViewMenuChecks();
     }
 
@@ -1554,15 +1669,63 @@
       if (editor) editor.layout();
     }
 
+    function unloadExtensionWebview() {
+      if (webviewFrame && webviewFrame.getAttribute('src') && webviewFrame.getAttribute('src') !== 'about:blank') {
+        webviewFrame.src = 'about:blank';
+      }
+    }
+
     function addToHistory(fileName, content, action, filePath) {
-      fileHistory.unshift({ name: fileName, path: filePath || fileName, content, action, date: new Date().toISOString() });
+      const entryDate = new Date().toISOString();
+      if (window.electronAPI && window.electronAPI.addHistoryEntry) {
+        window.electronAPI.addHistoryEntry({
+          name: fileName,
+          path: filePath || fileName,
+          content: String(content ?? ''),
+          action,
+          date: entryDate
+        }).then(updatedIndex => {
+          if (Array.isArray(updatedIndex)) {
+            fileHistory = updatedIndex;
+            if (settingsPanel.classList.contains('active') && document.querySelector('.settings-sidebar-item.active')?.dataset?.section === 'history') {
+              renderSettingsSection('history');
+            }
+          }
+        }).catch(() => {});
+        return;
+      }
+      fileHistory.unshift({ name: fileName, path: filePath || fileName, content, action, date: entryDate });
       if (fileHistory.length > 50) fileHistory.pop();
       try {
         localStorage.setItem('decibel_file_history', JSON.stringify(fileHistory));
       } catch (e) {}
     }
 
-    function loadHistory() {
+    async function loadHistory() {
+      if (window.electronAPI && window.electronAPI.loadHistory) {
+        try {
+          const diskIndex = await window.electronAPI.loadHistory();
+          fileHistory = Array.isArray(diskIndex) ? diskIndex : [];
+        } catch (e) {
+          fileHistory = [];
+        }
+        const legacyRaw = localStorage.getItem('decibel_file_history');
+        if (legacyRaw) {
+          try {
+            const legacyParsed = JSON.parse(legacyRaw);
+            if (Array.isArray(legacyParsed) && legacyParsed.length > 0 && window.electronAPI.migrateHistory) {
+              const res = await window.electronAPI.migrateHistory(legacyParsed);
+              if (res && res.ok) {
+                fileHistory = Array.isArray(res.index) ? res.index : fileHistory;
+                localStorage.removeItem('decibel_file_history');
+              }
+            } else if (Array.isArray(legacyParsed) && legacyParsed.length === 0) {
+              localStorage.removeItem('decibel_file_history');
+            }
+          } catch (e) {}
+        }
+        return;
+      }
       try {
         const saved = localStorage.getItem('decibel_file_history');
         if (saved) fileHistory = JSON.parse(saved);
@@ -1790,19 +1953,31 @@
       settingsContent.innerHTML = html;
     }
 
-    function openFromHistory(index) {
+    async function openFromHistory(index) {
       const entry = fileHistory[index];
       if (!entry) return;
+      let content = '';
+      if (entry.content !== undefined && entry.hash === undefined) {
+        content = entry.content || '';
+      } else if (entry.hash && window.electronAPI && window.electronAPI.readHistoryContent) {
+        const loaded = await window.electronAPI.readHistoryContent(entry.hash);
+        if (loaded === null) {
+          showDialog(escapeHtml(getLocalizedString('fileReadErrorText') + (entry.name || '')), 'sad');
+          return;
+        }
+        content = loaded;
+      }
       const id = makeUntitledId();
       const file = {
         id,
         name: entry.name,
         path: entry.name,
-        content: entry.content || '',
+        content,
         language: extToLanguage[getFileExt(entry.name)] || 'plaintext',
         model: null,
         scrollPosition: { scrollTop: 0, scrollLeft: 0 },
-        isUntitled: true
+        isUntitled: true,
+        draftDirty: true
       };
       openFiles.set(id, file);
       addTab(file);
@@ -1812,15 +1987,26 @@
       scheduleSessionSave();
     }
 
-    function deleteFromHistory(index) {
-      fileHistory.splice(index, 1);
-      localStorage.setItem('decibel_file_history', JSON.stringify(fileHistory));
+    async function deleteFromHistory(index) {
+      const entry = fileHistory[index];
+      if (window.electronAPI && window.electronAPI.deleteHistoryEntry) {
+        const updated = await window.electronAPI.deleteHistoryEntry(entry && entry.id ? entry.id : index);
+        if (Array.isArray(updated)) fileHistory = updated;
+      } else {
+        fileHistory.splice(index, 1);
+        try { localStorage.setItem('decibel_file_history', JSON.stringify(fileHistory)); } catch (e) {}
+      }
       renderSettingsSection('history');
     }
 
-    function clearHistory() {
-      fileHistory = [];
-      localStorage.setItem('decibel_file_history', JSON.stringify(fileHistory));
+    async function clearHistory() {
+      if (window.electronAPI && window.electronAPI.clearHistoryStore) {
+        const updated = await window.electronAPI.clearHistoryStore();
+        fileHistory = Array.isArray(updated) ? updated : [];
+      } else {
+        fileHistory = [];
+        try { localStorage.setItem('decibel_file_history', JSON.stringify(fileHistory)); } catch (e) {}
+      }
       renderSettingsSection('history');
     }
 
@@ -1861,6 +2047,7 @@
 
     function openSettings() {
       webviewContainer.classList.remove('active');
+      unloadExtensionWebview();
       htmlPreview.classList.remove('active');
       settingsPanel.classList.add('active');
       hideEditor();
@@ -1875,11 +2062,12 @@
 
     function closeWebviewAndRestoreEditor() {
       webviewContainer.classList.remove('active');
+      unloadExtensionWebview();
       htmlPreview.classList.remove('active');
       settingsPanel.classList.remove('active');
       syncMiniSnailVisibility();
       showEditor();
-      if (editor) editor.layout();
+      if (editor) scheduleEditorLayout();
     }
 
     settingsSidebar.addEventListener('click', function(e) {
@@ -1947,8 +2135,8 @@
 
     function minimizeWindow() { if (window.electronAPI) window.electronAPI.minimize(); }
     function maximizeWindow() { if (window.electronAPI) window.electronAPI.maximize(); }
-    function closeWindow() {
-      saveSessionToCache();
+    async function closeWindow() {
+      await flushSessionSave();
       if (window.electronAPI) window.electronAPI.close();
     }
 
@@ -2112,8 +2300,9 @@
       explorerVisible = !explorerVisible;
       fileExplorer.style.display = explorerVisible ? 'flex' : 'none';
       updateViewMenuChecks();
+      invalidateSnailRects();
       syncMiniSnailVisibility();
-      if (editor) editor.layout();
+      if (editor) scheduleEditorLayout();
       scheduleSessionSave();
     }
 
@@ -2241,7 +2430,10 @@
       const savePath = await window.electronAPI.saveFileDialog(sourceFile.name || 'untitled.txt');
       if (!savePath) return false;
 
-      const content = sourceFile.id === currentFileId ? editor.getValue() : sourceFile.content;
+      if (sourceFile.needsDiskLoad || sourceFile.needsDraftLoad) {
+        await ensureFileLoaded(sourceFile);
+      }
+      const content = getFileContent(sourceFile);
       const res = await window.electronAPI.saveFile(savePath, content);
       if (!res || !res.ok) {
         showDialog(escapeHtml(getLocalizedString('fileSaveErrorText') + savePath), 'sad');
@@ -2272,8 +2464,12 @@
       sourceFile.id = newId;
       sourceFile.name = newName;
       sourceFile.path = savePath;
-      sourceFile.content = content;
+      sourceFile.content = sourceFile.model ? null : content;
       sourceFile.isUntitled = false;
+      sourceFile.needsDiskLoad = false;
+      sourceFile.needsDraftLoad = false;
+      sourceFile.draftDirty = false;
+      sourceFile.draftSavedVersion = undefined;
       sourceFile.mtimeMs = res.mtimeMs || 0;
       sourceFile.size = res.size || 0;
       sourceFile.language = extToLanguage[getFileExt(newName)] || sourceFile.language || 'plaintext';
@@ -2374,7 +2570,6 @@
       if (!editor || !openFiles.has(fileId)) return;
       const prev = getCurrentFile();
       if (prev && prev.id !== fileId) {
-        prev.content = editor.getValue();
         prev.scrollPosition = { scrollTop: editor.getScrollTop(), scrollLeft: editor.getScrollLeft() };
       }
 
@@ -2397,21 +2592,29 @@
       }
       hideBrowserPanel();
       editorElement.classList.remove('hidden');
-      suppressContentChange = true;
-      if (!file.model) {
-        file.model = monaco.editor.createModel(file.content || '', file.language || 'plaintext');
-      }
-      editor.setModel(file.model);
-      suppressContentChange = false;
 
-      if (file.scrollPosition) {
-        editor.setScrollTop(file.scrollPosition.scrollTop || 0);
-        editor.setScrollLeft(file.scrollPosition.scrollLeft || 0);
-      }
+      const mountModel = () => {
+        if (currentFileId !== fileId || !openFiles.has(fileId)) return;
+        suppressContentChange = true;
+        ensureFileModel(file);
+        editor.setModel(file.model);
+        suppressContentChange = false;
 
-      updateStatusBar();
-      updateTabIcons();
-      scheduleSessionSave();
+        if (file.scrollPosition) {
+          editor.setScrollTop(file.scrollPosition.scrollTop || 0);
+          editor.setScrollLeft(file.scrollPosition.scrollLeft || 0);
+        }
+
+        updateStatusBar();
+        updateTabIcons();
+        scheduleSessionSave();
+      };
+
+      if (!file.model && (file.needsDiskLoad || file.needsDraftLoad)) {
+        ensureFileLoaded(file).then(mountModel);
+        return;
+      }
+      mountModel();
     }
 
     function updateStatusBar() {
@@ -2466,7 +2669,9 @@
       }
       const file = openFiles.get(fileId);
       if (file) {
-        addToHistory(file.name, file.content, 'closed', file.path);
+        if (file.type !== 'browser' && !file.needsDiskLoad && !file.needsDraftLoad) {
+          addToHistory(file.name, getFileContent(file), 'closed', file.path);
+        }
         if (!file.isUntitled && window.electronAPI) {
           window.electronAPI.unwatchFile(file.path);
         }
@@ -2474,6 +2679,7 @@
           file.model.dispose();
           file.model = null;
         }
+        file.content = null;
       }
       openFiles.delete(fileId);
       unsavedFiles.delete(fileId);
@@ -2503,9 +2709,11 @@
           } else {
             currentFileId = null;
             if (editor) {
+              const oldModel = editor.getModel();
               suppressContentChange = true;
               editor.setModel(monaco.editor.createModel('', 'plaintext'));
               suppressContentChange = false;
+              disposeOrphanModel(oldModel);
             }
             hideBrowserPanel();
             editorElement.classList.remove('hidden');
@@ -2539,10 +2747,15 @@
         return false;
       }
       if (!file.isUntitled && isAbsoluteDiskPath(file.path) && window.electronAPI) {
-        const content = file.id === currentFileId ? editor.getValue() : file.content;
+        if (file.needsDiskLoad || file.needsDraftLoad) {
+          await ensureFileLoaded(file);
+        }
+        const content = getFileContent(file);
         const res = await window.electronAPI.saveFile(file.path, content);
         if (res && res.ok) {
-          file.content = content;
+          file.content = file.model ? null : content;
+          file.draftDirty = false;
+          file.draftSavedVersion = undefined;
           file.mtimeMs = res.mtimeMs || file.mtimeMs;
           file.size = res.size || file.size;
           updateUnsavedState(file.id, false);
@@ -2649,13 +2862,19 @@
           const info = await window.electronAPI.readFileInfo(file.path);
           if (info && info.content !== null) {
             const scrollPos = file.scrollPosition || { scrollTop: 0, scrollLeft: 0 };
-            file.content = info.content;
             file.mtimeMs = info.mtimeMs;
             file.size = info.size;
-            if (file.model) {
+            file.needsDiskLoad = false;
+            file.needsDraftLoad = false;
+            file.draftDirty = false;
+            file.draftSavedVersion = undefined;
+            if (file.model && !file.model.isDisposed()) {
+              file.content = null;
               suppressContentChange = true;
               file.model.setValue(info.content);
               suppressContentChange = false;
+            } else {
+              file.content = info.content;
             }
             if (currentFileId === file.id && editor) {
               editor.setScrollTop(scrollPos.scrollTop);
@@ -2763,9 +2982,11 @@
       }
       currentFindMatches = matches;
       currentFindIndex = -1;
+      const MAX_FIND_DECORATIONS = 2000;
+      const decorMatches = matches.length > MAX_FIND_DECORATIONS ? matches.slice(0, MAX_FIND_DECORATIONS) : matches;
       findDecorationIds = editor.deltaDecorations(
         findDecorationIds,
-        matches.map(m => ({ range: m.range, options: { className: 'findMatch', stickiness: 1 } }))
+        decorMatches.map(m => ({ range: m.range, options: { className: 'findMatch', stickiness: 1 } }))
       );
       if (matches.length > 0) {
         searchCount.textContent = `${matches.length} ${getLocalizedString('matchesText') || 'совпадений'}`;
@@ -2819,7 +3040,13 @@
       updateFindMatches();
     }
 
-    searchInput.addEventListener('input', updateFindMatches);
+    searchInput.addEventListener('input', () => {
+      if (findDebounceTimer) clearTimeout(findDebounceTimer);
+      findDebounceTimer = setTimeout(() => {
+        findDebounceTimer = null;
+        updateFindMatches();
+      }, 150);
+    });
     searchInput.addEventListener('keydown', function(e) {
       if (e.key === 'Enter') findNext();
       if (e.key === 'Escape') hideSearchBar();
@@ -2832,11 +3059,26 @@
     document.getElementById('wholeWord').addEventListener('change', updateFindMatches);
     document.getElementById('regex').addEventListener('change', updateFindMatches);
 
-    function saveSessionToCache() {
+    function buildSessionPayload(forceAllDrafts) {
       const filesList = [];
+      const changedDrafts = [];
+      const activeDraftIds = [];
       for (const file of openFiles.values()) {
-        if (editor && currentFileId === file.id) {
-          file.content = editor.getValue();
+        const isDraft = file.type !== 'browser' && (file.isUntitled || unsavedFiles.has(file.id));
+        if (isDraft) {
+          activeDraftIds.push(file.id);
+          const hasModel = file.model && !file.model.isDisposed();
+          const currentVersion = hasModel ? file.model.getAlternativeVersionId() : undefined;
+          const needsWrite = forceAllDrafts || file.draftDirty || (hasModel && file.draftSavedVersion !== currentVersion) || (!hasModel && typeof file.content === 'string' && file.draftSavedVersion === undefined);
+          if (needsWrite && !file.needsDraftLoad && !file.needsDiskLoad) {
+            changedDrafts.push({ id: file.id, content: getFileContent(file) });
+            file.draftDirty = false;
+            if (hasModel) file.draftSavedVersion = currentVersion;
+            else file.draftSavedVersion = -1;
+          }
+        } else {
+          file.draftDirty = false;
+          file.draftSavedVersion = undefined;
         }
         filesList.push({
           id: file.id,
@@ -2844,7 +3086,7 @@
           path: file.path,
           type: file.type || 'file',
           url: file.url || '',
-          content: file.type === 'browser' ? '' : (file.isUntitled || unsavedFiles.has(file.id) ? file.content : ''),
+          hasDraft: isDraft,
           language: file.language,
           scrollPosition: file.scrollPosition,
           isUntitled: file.isUntitled,
@@ -2853,7 +3095,7 @@
         });
       }
       const session = {
-        version: 2,
+        version: 3,
         files: filesList,
         currentFileId,
         splitFileId,
@@ -2867,16 +3109,76 @@
         showStatusBar,
         interfaceScale: parseInt(localStorage.getItem('interfaceScale'), 10) || 100
       };
+      return { session, changedDrafts, activeDraftIds };
+    }
+
+    function saveSessionToCache() {
+      sessionHasPendingChanges = false;
+      if (window.electronAPI && window.electronAPI.saveSession) {
+        const payload = buildSessionPayload(false);
+        window.electronAPI.saveSession(payload).catch(() => {});
+        return;
+      }
+      const payload = buildSessionPayload(true);
+      const draftMap = new Map(payload.changedDrafts.map(d => [d.id, d.content]));
+      payload.session.files.forEach(f => { f.content = draftMap.get(f.id) || ''; });
       try {
-        localStorage.setItem('decibel_note_session', JSON.stringify(session));
+        localStorage.setItem('decibel_note_session', JSON.stringify(payload.session));
       } catch (e) {}
     }
 
+    async function flushSessionSave() {
+      if (sessionSaveTimer) {
+        clearTimeout(sessionSaveTimer);
+        sessionSaveTimer = null;
+      }
+      sessionHasPendingChanges = false;
+      if (window.electronAPI && window.electronAPI.saveSession) {
+        try {
+          await window.electronAPI.saveSession(buildSessionPayload(false));
+        } catch (e) {}
+        return;
+      }
+      saveSessionToCache();
+    }
+
+    function saveSessionSync() {
+      if (sessionSaveTimer) {
+        clearTimeout(sessionSaveTimer);
+        sessionSaveTimer = null;
+      }
+      if (!sessionHasPendingChanges) return;
+      sessionHasPendingChanges = false;
+      if (window.electronAPI && window.electronAPI.saveSessionSync) {
+        try {
+          window.electronAPI.saveSessionSync(buildSessionPayload(false));
+        } catch (e) {}
+      } else {
+        saveSessionToCache();
+      }
+    }
+
     async function restoreSessionFromCache() {
-      const sessionStr = localStorage.getItem('decibel_note_session');
-      if (!sessionStr) return;
+      let session = null;
+      let fromLegacyLocalStorage = false;
+      if (window.electronAPI && window.electronAPI.loadSession) {
+        try {
+          session = await window.electronAPI.loadSession();
+        } catch (e) {
+          session = null;
+        }
+      }
+      if (!session) {
+        const sessionStr = localStorage.getItem('decibel_note_session');
+        if (!sessionStr) return;
+        try {
+          session = JSON.parse(sessionStr);
+          fromLegacyLocalStorage = true;
+        } catch (e) {
+          return;
+        }
+      }
       try {
-        const session = JSON.parse(sessionStr);
         if (session.theme) {
           currentTheme = session.theme;
           monaco.editor.setTheme(currentTheme);
@@ -2893,7 +3195,7 @@
         if (session.showStatusBar !== undefined) {
           showStatusBar = session.showStatusBar;
           statusBar.style.display = showStatusBar ? 'flex' : 'none';
-      document.body.classList.toggle('no-status-bar', !showStatusBar);
+          document.body.classList.toggle('no-status-bar', !showStatusBar);
         }
         if (session.interfaceScale) applyInterfaceScalePercent(parseInt(String(session.interfaceScale), 10) || 100);
         if (session.appLanguage) currentLanguage = session.appLanguage;
@@ -2920,39 +3222,38 @@
               continue;
             }
             const isDisk = !item.isUntitled && isAbsoluteDiskPath(item.path);
-            let content = item.content || '';
-            let mtimeMs = item.mtimeMs || 0;
-            let size = item.size || 0;
-            if (isDisk && !unsavedFiles.has(item.id) && window.electronAPI) {
-              const info = await window.electronAPI.readFileInfo(item.path);
-              if (!info || info.content === null) continue;
-              content = info.content;
-              mtimeMs = info.mtimeMs;
-              size = info.size;
-            }
             const id = isDisk ? makeFileId(item.path) : (item.id || makeUntitledId());
             if (openFiles.has(id)) continue;
+            const isDraft = Boolean(item.hasDraft || !isDisk || unsavedFiles.has(id) || unsavedFiles.has(item.id));
+            if (isDisk && !isDraft && window.electronAPI && window.electronAPI.pathExists) {
+              const exists = await window.electronAPI.pathExists(item.path);
+              if (!exists) continue;
+            }
+            const hasLegacyInlineContent = typeof item.content === 'string' && item.content.length > 0;
             const file = {
               id,
               name: item.name || getBaseName(item.path),
               path: item.path || item.name,
-              content,
+              content: hasLegacyInlineContent ? item.content : '',
               language: item.language || extToLanguage[getFileExt(item.name || item.path)] || 'plaintext',
               model: null,
               scrollPosition: item.scrollPosition || { scrollTop: 0, scrollLeft: 0 },
               isUntitled: !isDisk,
-              mtimeMs,
-              size
+              mtimeMs: item.mtimeMs || 0,
+              size: item.size || 0,
+              needsDraftLoad: !hasLegacyInlineContent && isDraft && Boolean(item.hasDraft) && Boolean(window.electronAPI?.readSessionDraft),
+              needsDiskLoad: !hasLegacyInlineContent && isDisk && !isDraft,
+              draftDirty: hasLegacyInlineContent && isDraft
             };
             openFiles.set(id, file);
             addTab(file);
             if (isDisk && window.electronAPI) {
-              await window.electronAPI.watchFile(file.path, mtimeMs, size);
+              await window.electronAPI.watchFile(file.path, file.mtimeMs, file.size);
             }
           }
           if (session.currentFileId && openFiles.has(session.currentFileId)) {
             setActiveTab(session.currentFileId);
-          } else if (tabs.children[0]) {
+          } else if (tabs.children[0] && tabs.children[0].dataset && tabs.children[0].dataset.id) {
             setActiveTab(tabs.children[0].dataset.id);
           }
         }
@@ -2963,7 +3264,11 @@
           splitRatio = session.splitRatio;
         }
         if (session.splitFileId && openFiles.has(session.splitFileId) && session.splitFileId !== currentFileId) {
-          openSplitWithFile(session.splitFileId);
+          await openSplitWithFile(session.splitFileId);
+        }
+        if (fromLegacyLocalStorage && window.electronAPI && window.electronAPI.saveSession) {
+          const ok = await window.electronAPI.saveSession(buildSessionPayload(true));
+          if (ok) localStorage.removeItem('decibel_note_session');
         }
         updateViewMenuChecks();
       } catch (e) {}
@@ -2993,7 +3298,12 @@
       }
     });
 
-    window.addEventListener('beforeunload', saveSessionToCache);
+    window.addEventListener('beforeunload', saveSessionSync);
+    window.addEventListener('resize', () => {
+      invalidateSnailRects();
+      scheduleEditorLayout();
+      scheduleSplitLayout();
+    });
 
     let monacoVsPath = new URL('monaco/min/vs', window.location.href).href;
     try {
@@ -3010,7 +3320,7 @@
       currentLanguage = localStorage.getItem('appLanguage') || 'gb';
       loadFileLanguagesCache();
       loadUnsavedFiles();
-      loadHistory();
+      await loadHistory();
       showStatusBar = localStorage.getItem('showStatusBar') !== 'false';
       showLanguageIcons = localStorage.getItem('showLanguageIcons') !== 'false';
       wordWrapEnabled = localStorage.getItem('wordWrap') === 'on';
@@ -3026,7 +3336,7 @@
         value: '',
         language: 'plaintext',
         theme: currentTheme,
-        automaticLayout: true,
+        automaticLayout: false,
         minimap: { enabled: !hideMinimap },
         fontSize: savedFontSize,
         lineNumbers: 'on',
@@ -3083,12 +3393,22 @@
         }
       });
 
+      if (typeof ResizeObserver !== 'undefined') {
+        editorResizeObserver = new ResizeObserver(entries => {
+          for (const entry of entries) {
+            if (entry.target === editorElement) scheduleEditorLayout();
+            else if (entry.target === splitEditorEl) scheduleSplitLayout();
+          }
+        });
+        editorResizeObserver.observe(editorElement);
+      }
+
       editor.onDidChangeModelContent(function() {
         if (suppressContentChange) return;
         const file = getCurrentFile();
         if (file) {
-          file.content = editor.getValue();
-          updateUnsavedState(file.id, true);
+          file.draftDirty = true;
+          if (!unsavedFiles.has(file.id)) updateUnsavedState(file.id, true);
           scheduleSessionSave();
         }
       });
@@ -3145,8 +3465,8 @@
           editorElement.style.flex = `${splitRatio} 1 0`;
           browserPanel.style.flex = `${splitRatio} 1 0`;
           splitPane.style.flex = `${1 - splitRatio} 1 0`;
-          if (editor) editor.layout();
-          if (splitEditor) splitEditor.layout();
+          scheduleEditorLayout();
+          scheduleSplitLayout();
         });
         document.addEventListener('mouseup', function() {
           if (splitDragging) {
@@ -3341,27 +3661,31 @@
 
       function watchThemeChanges() {
         const observer = new MutationObserver(mutations => {
+          let themeChanged = false;
           mutations.forEach(mutation => {
             if (mutation.type === 'attributes' && mutation.attributeName === 'href' && mutation.target.id === 'custom-theme-link') {
               currentThemeFile = null;
+              themeChanged = true;
               loadCustomThemeFromLink();
             }
             if (mutation.type === 'childList') {
               mutation.addedNodes.forEach(node => {
                 if (node.nodeType === 1 && node.id === 'custom-theme-link') {
                   currentThemeFile = null;
+                  themeChanged = true;
                   loadCustomThemeFromLink();
                 }
               });
               mutation.removedNodes.forEach(node => {
                 if (node.nodeType === 1 && node.id === 'custom-theme-link') {
                   currentThemeFile = null;
+                  themeChanged = true;
                   applyTheme('vs-dark');
                 }
               });
             }
           });
-          applyThemeFromCSS();
+          if (themeChanged) applyThemeFromCSS();
         });
         observer.observe(document.head, {
           childList: true,

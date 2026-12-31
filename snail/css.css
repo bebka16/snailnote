@@ -437,20 +437,33 @@ body {
     }
     
     .head {
+      position: relative;
+      overflow: hidden;
       width: 100%;
       height: 30px;
       background-color: rgb(240, 88, 88);
+    }
+    .head::before {
+      content: '';
+      position: absolute;
+      inset: 0 -40px 0 -40px;
+      pointer-events: none;
       background-image: linear-gradient(-45deg, rgba(255, 255, 255, 0.15) 25%, transparent 25%, transparent 50%, rgba(255, 255, 255, 0.15) 50%, rgba(255, 255, 255, 0.15) 75%, transparent 75%, transparent);
       background-size: 40px 40px;
       animation: moveStripe 2s linear infinite;
+      will-change: transform;
+    }
+    .head > * {
+      position: relative;
+      z-index: 1;
     }
     
     @keyframes moveStripe {
       from {
-        background-position: 0 0;
+        transform: translate3d(0, 0, 0);
       }
       to {
-        background-position: 40px 0;
+        transform: translate3d(40px, 0, 0);
       }
     }
 

@@ -3,6 +3,7 @@ const path = require('path');
 const fs = require('fs');
 const os = require('os');
 const http = require('http');
+const crypto = require('crypto');
 
 app.commandLine.appendSwitch('disable-features', 'HardwareMediaKeyHandling,AutofillServerCommunication,Translate,OptimizationHints');
 app.commandLine.appendSwitch('disable-breakpad');
@@ -365,6 +366,164 @@ function getWindowStatePath() {
   return path.join(app.getPath('userData'), 'window-state.json');
 }
 
+// --- Disk-backed History & Session Draft Storage (keeps full file snapshots out of localStorage) ---
+const MAX_HISTORY_ENTRIES = 50;
+let historyQueue = Promise.resolve();
+let sessionQueue = Promise.resolve();
+let tmpWriteCounter = 0;
+
+function getHistoryDir() {
+  return path.join(app.getPath('userData'), 'snail-history');
+}
+function getHistoryIndexPath() {
+  return path.join(getHistoryDir(), 'index.json');
+}
+function getHistoryBlobsDir() {
+  return path.join(getHistoryDir(), 'blobs');
+}
+function getSessionDir() {
+  return path.join(app.getPath('userData'), 'snail-session');
+}
+function getSessionFilePath() {
+  return path.join(getSessionDir(), 'session.json');
+}
+function getSessionDraftsDir() {
+  return path.join(getSessionDir(), 'drafts');
+}
+
+function sha256Hex(value) {
+  return crypto.createHash('sha256').update(String(value ?? ''), 'utf8').digest('hex');
+}
+
+function isValidSha256(hex) {
+  return typeof hex === 'string' && /^[a-f0-9]{64}$/.test(hex);
+}
+
+async function ensureDir(dirPath) {
+  await fs.promises.mkdir(dirPath, { recursive: true });
+}
+
+function ensureDirSync(dirPath) {
+  fs.mkdirSync(dirPath, { recursive: true });
+}
+
+async function writeFileAtomic(targetPath, data) {
+  await ensureDir(path.dirname(targetPath));
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${++tmpWriteCounter}`;
+  await fs.promises.writeFile(tmpPath, data, 'utf8');
+  try {
+    await fs.promises.rename(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      await fs.promises.writeFile(targetPath, data, 'utf8');
+    } finally {
+      try { await fs.promises.unlink(tmpPath); } catch (e) {}
+    }
+  }
+}
+
+function writeFileAtomicSync(targetPath, data) {
+  ensureDirSync(path.dirname(targetPath));
+  const tmpPath = `${targetPath}.tmp.${process.pid}.${++tmpWriteCounter}`;
+  fs.writeFileSync(tmpPath, data, 'utf8');
+  try {
+    fs.renameSync(tmpPath, targetPath);
+  } catch (err) {
+    try {
+      fs.writeFileSync(targetPath, data, 'utf8');
+    } finally {
+      try { fs.unlinkSync(tmpPath); } catch (e) {}
+    }
+  }
+}
+
+function runHistoryOp(fn) {
+  const next = historyQueue.then(fn, fn);
+  historyQueue = next.catch(() => {});
+  return next;
+}
+
+function runSessionOp(fn) {
+  const next = sessionQueue.then(fn, fn);
+  sessionQueue = next.catch(() => {});
+  return next;
+}
+
+async function readHistoryIndexRaw() {
+  try {
+    const raw = await fs.promises.readFile(getHistoryIndexPath(), 'utf8');
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+async function writeHistoryBlobIfMissing(content) {
+  const str = String(content ?? '');
+  if (!str.length) return { hash: '', size: 0 };
+  const hash = sha256Hex(str);
+  const blobPath = path.join(getHistoryBlobsDir(), `${hash}.txt`);
+  try {
+    await fs.promises.access(blobPath, fs.constants.F_OK);
+  } catch (e) {
+    await writeFileAtomic(blobPath, str);
+  }
+  return { hash, size: Buffer.byteLength(str, 'utf8') };
+}
+
+async function gcHistoryBlobs(index) {
+  try {
+    const blobsDir = getHistoryBlobsDir();
+    const keep = new Set();
+    for (const item of index) {
+      if (item && isValidSha256(item.hash)) keep.add(`${item.hash}.txt`);
+    }
+    const files = await fs.promises.readdir(blobsDir);
+    await Promise.all(
+      files
+        .filter(name => name.endsWith('.txt') && !keep.has(name))
+        .map(name => fs.promises.unlink(path.join(blobsDir, name)).catch(() => {}))
+    );
+  } catch (e) {}
+}
+
+async function gcSessionDrafts(activeDraftIds) {
+  try {
+    const draftsDir = getSessionDraftsDir();
+    const keep = new Set();
+    if (Array.isArray(activeDraftIds)) {
+      for (const id of activeDraftIds) {
+        if (typeof id === 'string' && id) keep.add(`${sha256Hex(id)}.txt`);
+      }
+    }
+    const files = await fs.promises.readdir(draftsDir);
+    await Promise.all(
+      files
+        .filter(name => name.endsWith('.txt') && !keep.has(name))
+        .map(name => fs.promises.unlink(path.join(draftsDir, name)).catch(() => {}))
+    );
+  } catch (e) {}
+}
+
+function gcSessionDraftsSync(activeDraftIds) {
+  try {
+    const draftsDir = getSessionDraftsDir();
+    const keep = new Set();
+    if (Array.isArray(activeDraftIds)) {
+      for (const id of activeDraftIds) {
+        if (typeof id === 'string' && id) keep.add(`${sha256Hex(id)}.txt`);
+      }
+    }
+    const files = fs.readdirSync(draftsDir);
+    for (const name of files) {
+      if (name.endsWith('.txt') && !keep.has(name)) {
+        try { fs.unlinkSync(path.join(draftsDir, name)); } catch (e) {}
+      }
+    }
+  } catch (e) {}
+}
+
 function loadWindowState() {
   try {
     const raw = fs.readFileSync(getWindowStatePath(), 'utf8');
@@ -647,6 +806,162 @@ ipcMain.handle('read-file-binary', async (event, filePath) => {
 });
 
 ipcMain.handle('get-home-dir', () => os.homedir());
+
+ipcMain.handle('history-load', async () => {
+  return runHistoryOp(async () => readHistoryIndexRaw());
+});
+
+ipcMain.handle('history-add', async (event, entry) => {
+  return runHistoryOp(async () => {
+    if (!entry || typeof entry !== 'object') return readHistoryIndexRaw();
+    const index = await readHistoryIndexRaw();
+    const { hash, size } = await writeHistoryBlobIfMissing(entry.content || '');
+    const record = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2, 10)}`,
+      name: String(entry.name || 'untitled.txt'),
+      path: String(entry.path || entry.name || 'untitled.txt'),
+      action: String(entry.action || 'opened'),
+      date: entry.date || new Date().toISOString(),
+      hash,
+      size
+    };
+    index.unshift(record);
+    if (index.length > MAX_HISTORY_ENTRIES) index.length = MAX_HISTORY_ENTRIES;
+    await writeFileAtomic(getHistoryIndexPath(), JSON.stringify(index));
+    await gcHistoryBlobs(index);
+    return index;
+  });
+});
+
+ipcMain.handle('history-migrate', async (event, legacyEntries) => {
+  return runHistoryOp(async () => {
+    if (!Array.isArray(legacyEntries)) return { ok: false, index: await readHistoryIndexRaw() };
+    const existing = await readHistoryIndexRaw();
+    const migrated = [];
+    const limit = Math.min(legacyEntries.length, MAX_HISTORY_ENTRIES);
+    for (let i = 0; i < limit; i++) {
+      const entry = legacyEntries[i];
+      if (!entry || typeof entry !== 'object') continue;
+      const { hash, size } = await writeHistoryBlobIfMissing(entry.content || '');
+      migrated.push({
+        id: entry.id || `mig-${Date.now()}-${i}`,
+        name: String(entry.name || 'untitled.txt'),
+        path: String(entry.path || entry.name || 'untitled.txt'),
+        action: String(entry.action || 'opened'),
+        date: entry.date || new Date().toISOString(),
+        hash,
+        size
+      });
+    }
+    const merged = existing.concat(migrated).slice(0, MAX_HISTORY_ENTRIES);
+    await writeFileAtomic(getHistoryIndexPath(), JSON.stringify(merged));
+    await gcHistoryBlobs(merged);
+    return { ok: true, index: merged };
+  });
+});
+
+ipcMain.handle('history-read-content', async (event, hash) => {
+  if (!hash) return '';
+  if (!isValidSha256(hash)) return '';
+  try {
+    return await fs.promises.readFile(path.join(getHistoryBlobsDir(), `${hash}.txt`), 'utf8');
+  } catch (e) {
+    return null;
+  }
+});
+
+ipcMain.handle('history-delete', async (event, idOrIndex) => {
+  return runHistoryOp(async () => {
+    const index = await readHistoryIndexRaw();
+    if (typeof idOrIndex === 'string') {
+      const pos = index.findIndex(item => item && item.id === idOrIndex);
+      if (pos !== -1) index.splice(pos, 1);
+    } else if (typeof idOrIndex === 'number' && idOrIndex >= 0 && idOrIndex < index.length) {
+      index.splice(idOrIndex, 1);
+    }
+    await writeFileAtomic(getHistoryIndexPath(), JSON.stringify(index));
+    await gcHistoryBlobs(index);
+    return index;
+  });
+});
+
+ipcMain.handle('history-clear', async () => {
+  return runHistoryOp(async () => {
+    await writeFileAtomic(getHistoryIndexPath(), '[]');
+    await gcHistoryBlobs([]);
+    return [];
+  });
+});
+
+ipcMain.handle('session-load', async () => {
+  return runSessionOp(async () => {
+    try {
+      const raw = await fs.promises.readFile(getSessionFilePath(), 'utf8');
+      return JSON.parse(raw);
+    } catch (e) {
+      return null;
+    }
+  });
+});
+
+ipcMain.handle('session-read-draft', async (event, fileId) => {
+  if (typeof fileId !== 'string' || !fileId) return null;
+  try {
+    const draftPath = path.join(getSessionDraftsDir(), `${sha256Hex(fileId)}.txt`);
+    return await fs.promises.readFile(draftPath, 'utf8');
+  } catch (e) {
+    return null;
+  }
+});
+
+ipcMain.handle('session-save', async (event, payload) => {
+  return runSessionOp(async () => {
+    if (!payload || typeof payload !== 'object') return false;
+    const { session, changedDrafts, activeDraftIds } = payload;
+    if (Array.isArray(changedDrafts) && changedDrafts.length > 0) {
+      const draftsDir = getSessionDraftsDir();
+      await ensureDir(draftsDir);
+      for (const draft of changedDrafts) {
+        if (!draft || typeof draft.id !== 'string' || !draft.id) continue;
+        const draftPath = path.join(draftsDir, `${sha256Hex(draft.id)}.txt`);
+        await writeFileAtomic(draftPath, String(draft.content ?? ''));
+      }
+    }
+    if (session && typeof session === 'object') {
+      await writeFileAtomic(getSessionFilePath(), JSON.stringify(session));
+    }
+    if (Array.isArray(activeDraftIds)) {
+      await gcSessionDrafts(activeDraftIds);
+    }
+    return true;
+  });
+});
+
+ipcMain.on('session-save-sync', (event, payload) => {
+  try {
+    if (payload && typeof payload === 'object') {
+      const { session, changedDrafts, activeDraftIds } = payload;
+      if (Array.isArray(changedDrafts) && changedDrafts.length > 0) {
+        const draftsDir = getSessionDraftsDir();
+        ensureDirSync(draftsDir);
+        for (const draft of changedDrafts) {
+          if (!draft || typeof draft.id !== 'string' || !draft.id) continue;
+          const draftPath = path.join(draftsDir, `${sha256Hex(draft.id)}.txt`);
+          writeFileAtomicSync(draftPath, String(draft.content ?? ''));
+        }
+      }
+      if (session && typeof session === 'object') {
+        writeFileAtomicSync(getSessionFilePath(), JSON.stringify(session));
+      }
+      if (Array.isArray(activeDraftIds)) {
+        gcSessionDraftsSync(activeDraftIds);
+      }
+    }
+    event.returnValue = true;
+  } catch (e) {
+    event.returnValue = false;
+  }
+});
 
 ipcMain.handle('start-local-server', async (event, dirPath) => {
   return startLocalServer(dirPath);
