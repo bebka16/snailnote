@@ -2,6 +2,11 @@
   "name": "Snail",
   "version": "2.2.0",
   "description": "The note of the snail :)",
+  "homepage": "https://decibel.by",
+  "author": {
+    "name": "bebka16",
+    "email": "bebka4@gmail.com"
+  },
   "main": "main.js",
   "scripts": {
     "start": "electron .",
@@ -25,7 +30,7 @@
         "AppImage",
         "deb"
       ],
-      "icon": "snail.png",
+      "icon": "snail-icon.png",
       "category": "Development"
     },
     "mac": {
@@ -33,7 +38,7 @@
         "dmg",
         "zip"
       ],
-      "icon": "snail.png",
+      "icon": "snail-icon.png",
       "category": "public.app-category.developer-tools"
     },
     "files": [
@@ -41,6 +46,7 @@
       "preload.js",
       "snail.ico",
       "snail.png",
+      "snail-icon.png",
       "package.json",
       "snail/**/*",
       "monaco/**/*",
